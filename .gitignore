@@ -24,3 +24,13 @@ __pycache__
 /test_videos
 /results
 /ckpts
+
+# Local working files
+venv/
+output/
+assets/jpg/
+assets/jpg_upscaled/
+assets/FBS_01.files/
+assets/FBS_01.psx
+assets/Model/
+assets/backup01/

@@ -14,7 +14,44 @@
 
 from typing import Callable, Optional
 from diffusers.models.normalization import RMSNorm
+import torch
 from torch import nn
+
+
+try:
+    from apex.normalization import FusedRMSNorm as _FusedRMSNorm
+    from apex.normalization import FusedLayerNorm as _FusedLayerNorm
+    _has_apex = True
+except ImportError:
+    _has_apex = False
+
+    class _FusedRMSNorm(nn.Module):
+        def __init__(self, normalized_shape, eps=1e-5, elementwise_affine=True):
+            super().__init__()
+            if isinstance(normalized_shape, int):
+                normalized_shape = (normalized_shape,)
+            self.normalized_shape = normalized_shape
+            self.eps = eps
+            if elementwise_affine:
+                self.weight = nn.Parameter(torch.ones(normalized_shape))
+            else:
+                self.register_parameter("weight", None)
+
+        def forward(self, x):
+            rms = x.pow(2).mean(-1, keepdim=True).add(self.eps).rsqrt()
+            x = x * rms
+            if self.weight is not None:
+                x = x * self.weight
+            return x
+
+    class _FusedLayerNorm(nn.Module):
+        def __init__(self, normalized_shape, eps=1e-5, elementwise_affine=True):
+            super().__init__()
+            self.ln = nn.LayerNorm(normalized_shape, eps=eps,
+                                   elementwise_affine=elementwise_affine)
+
+        def forward(self, x):
+            return self.ln(x)
 
 # (dim: int, eps: float, elementwise_affine: bool)
 norm_layer_type = Callable[[int, float, bool], nn.Module]
@@ -41,18 +78,14 @@ def get_norm_layer(norm_type: Optional[str]) -> norm_layer_type:
             )
 
         if norm_type == "fusedln":
-            from apex.normalization import FusedLayerNorm
-
-            return FusedLayerNorm(
+            return _FusedLayerNorm(
                 normalized_shape=dim,
                 elementwise_affine=elementwise_affine,
                 eps=eps,
             )
 
         if norm_type == "fusedrms":
-            from apex.normalization import FusedRMSNorm
-
-            return FusedRMSNorm(
+            return _FusedRMSNorm(
                 normalized_shape=dim,
                 elementwise_affine=elementwise_affine,
                 eps=eps,

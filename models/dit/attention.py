@@ -15,9 +15,57 @@
 import torch
 import torch.nn.functional as F
 
-from flash_attn import flash_attn_varlen_func
-
 from torch import nn
+
+try:
+    from flash_attn import flash_attn_varlen_func as _flash_attn_varlen_func
+    _has_flash_attn = True
+except ImportError:
+    _has_flash_attn = False
+
+def _varlen_sdpa_fallback(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, **kwargs):
+    """Fallback for flash_attn_varlen_func using PyTorch SDPA (packed varlen → padded batch)."""
+    batch_size = len(cu_seqlens_q) - 1
+    num_heads = q.shape[1]
+    head_dim = q.shape[2]
+
+    q_lens = (cu_seqlens_q[1:] - cu_seqlens_q[:-1]).tolist()
+    k_lens = (cu_seqlens_k[1:] - cu_seqlens_k[:-1]).tolist()
+
+    q_padded = q.new_zeros(batch_size, max_seqlen_q, num_heads, head_dim)
+    k_padded = k.new_zeros(batch_size, max_seqlen_k, num_heads, head_dim)
+    v_padded = v.new_zeros(batch_size, max_seqlen_k, num_heads, head_dim)
+
+    for i in range(batch_size):
+        qs, qe = int(cu_seqlens_q[i]), int(cu_seqlens_q[i + 1])
+        ks, ke = int(cu_seqlens_k[i]), int(cu_seqlens_k[i + 1])
+        q_padded[i, :q_lens[i]] = q[qs:qe]
+        k_padded[i, :k_lens[i]] = k[ks:ke]
+        v_padded[i, :k_lens[i]] = v[ks:ke]
+
+    q_padded = q_padded.transpose(1, 2)
+    k_padded = k_padded.transpose(1, 2)
+    v_padded = v_padded.transpose(1, 2)
+
+    key_mask = torch.zeros(batch_size, 1, 1, max_seqlen_k, dtype=torch.bool, device=q.device)
+    for i, kl in enumerate(k_lens):
+        key_mask[i, 0, 0, :kl] = True
+    attn_mask = torch.zeros(batch_size, 1, 1, max_seqlen_k, dtype=q.dtype, device=q.device)
+    attn_mask.masked_fill_(~key_mask, float("-inf"))
+
+    out = F.scaled_dot_product_attention(q_padded, k_padded, v_padded, attn_mask=attn_mask)
+    out = out.transpose(1, 2)
+
+    result = torch.zeros_like(q)
+    for i in range(batch_size):
+        qs, qe = int(cu_seqlens_q[i]), int(cu_seqlens_q[i + 1])
+        result[qs:qe] = out[i, :q_lens[i]]
+    return result
+
+def flash_attn_varlen_func(*args, **kwargs):
+    if _has_flash_attn:
+        return _flash_attn_varlen_func(*args, **kwargs)
+    return _varlen_sdpa_fallback(*args, **kwargs)
 
 class TorchAttention(nn.Module):
     def tflops(self, args, kwargs, output) -> float:
