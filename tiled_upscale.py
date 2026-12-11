@@ -104,6 +104,15 @@ def load_runner(config_path: str, dit_checkpoint: str) -> VideoDiffusionInfer:
     runner.config.diffusion.timesteps.sampling.steps = 1
     runner.configure_diffusion()
 
+    # torch.compile with aot_eager backend (Windows-compatible, no Triton/cudagraphs).
+    # Traces the graph ahead-of-time to reduce Python dispatch overhead.
+    try:
+        runner.dit = torch.compile(runner.dit, backend="aot_eager")
+        runner.vae = torch.compile(runner.vae, backend="aot_eager")
+        print("torch.compile: aot_eager active")
+    except Exception as e:
+        print(f"torch.compile unavailable ({e}), using eager mode")
+
     vram_used = torch.cuda.memory_allocated() / 1e9
     vram_total = torch.cuda.get_device_properties(0).total_memory / 1e9
     print(f"VRAM after model load: {vram_used:.1f} / {vram_total:.0f} GB")

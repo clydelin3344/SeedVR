@@ -69,18 +69,17 @@
 
 減少 tile 數量是最直接的加速手段。找到 VRAM 能承受的最大 tile_size：
 
-| tile_size | DiT tokens | tiles/張（3496×4656） | 速度提升 | 狀態 |
-|-----------|-----------|----------------------|---------|------|
-| 256（現行）| 1,024 | 432 | 基準 | ✅ 穩定 |
-| 320 | 1,600 | 252 | **~42% 快** | ⬜ 未測試 |
-| 384 | 2,304 | 165 | **~62% 快** | ⬜ 未測試 |
-| 512 | 4,096 | 88 | ~80% 快 | ❌ VRAM 溢出（paging stall） |
+| tile_size | DiT tokens | tiles/張 | 穩定每 tile | 穩定每張圖 | VRAM | 狀態 |
+|-----------|-----------|----------|------------|-----------|------|------|
+| 256（現行）| 1,024 | 432 | ~2.1s | **~900s（15 min）** | 15.8 GB | ✅ 穩定，速度最快 |
+| 384 | 2,304 | 165 | ~9.1s | ~1500s（25 min）| 15.8 GB | ✅ 穩定，但比 256 慢 67% |
+| 512 | 4,096 | 88 | — | — | — | ❌ VRAM paging stall |
 
-**建議先測 384**：tokens 是 256 的 2.25 倍（遠低於造成 stall 的 512 的 4 倍），有很大機率能穩定運行。
+**測試結論（2026-12-10）**：tile_size=384 實測比 256 慢 ~67%。  
+原因：per-tile 時間從 2.1s 暴增到 9.1s（4.4×），因為 DiT Attention 計算量 O(n²) 增加 5.3×，VAE decode 面積增加 2.25×；而 tile 數量只減少 2.6×（432→165），遠不足以抵消。  
+**tile_size=256 是此 GPU（RTX 3080）的最佳選擇。**
 
-```bash
-python tiled_upscale.py --input <圖> --tile_size 384 --output ./output/test_384.png
-```
+首次 JIT 開銷：384 只需額外 ~165s（大部分 kernel 已從 tile_size=256 快取），遠少於第一次 tile_size=256 的 ~2265s。
 
 ---
 
@@ -130,11 +129,11 @@ pip install flash_attn --find-links https://github.com/bdashore3/flash-attention
 
 ---
 
-## 建議執行順序
+## 建議執行順序（更新後）
 
 ```
-1. 測試 tile_size=384  → 預期 ~62% 加速（每張從 ~900s → ~350s）
-2. 測試 overlap=32     → 再疊加 ~20% 加速
-3. 加入 torch.compile  → 再疊加 15–30%
-4. 長期：flash_attn / WSL2 → 最大效益（5× 加速）
+❌ 方案 A (tile_size=384) → 實測比 256 慢 67%，不採用
+✅ 方案 B：overlap=32    → 在 tile_size=256 基礎上，tiles 432→336，節省 ~22%（900s → ~700s）
+✅ 方案 C：torch.compile → 再疊加 15–30%（~700s → ~490-595s）
+🔑 方案 D：flash_attn   → VRAM 大降，可能讓 tile_size=512 可行（88 tiles × faster/tile）
 ```
