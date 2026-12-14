@@ -83,57 +83,81 @@
 
 ---
 
-### 方案 B：減少 overlap（立即可用，輕微品質取捨）
+### 方案 B：減少 overlap（✅ 實測有效）
 
-| overlap | tiles/張 | 節省 | 風險 |
-|---------|---------|------|------|
-| 64（現行）| 432 | — | 無 |
-| 32 | 336 | **~22%** | 高頻紋理邊界可能有微縫 |
-| 16 | 300 | **~31%** | 明顯縫的風險較高 |
+**測試結論（2026-12-11）**：overlap=32 實測穩定加速 **~17%**（900s → ~750s/張）。
 
-可與方案 A 疊加使用。
+| overlap | tiles/張 | 預估節省 | 實測穩定速度 | 狀態 |
+|---------|---------|---------|------------|------|
+| 64（現行）| 432 | — | ~900s/張 | ✅ 基準 |
+| **32** | **336** | **~22%** | **~750s/張（實測）** | ✅ 採用 |
+| 16 | 300 | ~31% | 未測 | ⚠️ 明顯縫風險 |
+
+**批次測試資料（5 張，2026-12-11）：**
+
+| 張次 | 時間 | 說明 |
+|------|------|------|
+| 3.jpg（第 1 張）| 926s | JIT warmup（已快取，比首批快 3.4×） |
+| 10.jpg（第 2 張）| 914s | 仍在暖機 |
+| 15.jpg（第 3 張）| 1624s | WDDM paging stall（異常峰值） |
+| 20.jpg（第 4 張）| 761s | 穩定 |
+| 25.jpg（第 5 張）| 740s | 穩定 |
+
+預估/實測差異（22% vs 17%）：每張有固定 overhead（圖片讀寫、blending）不隨 tile 數縮放。
+
+**品質待確認**：overlap=32 邊界縫合未做視覺比對，建議正式批次前人工確認輸出圖品質。
 
 ---
 
-### 方案 C：torch.compile（中等難度，+15~30%）
+### 方案 C：torch.compile（❌ Windows + WSL 均不可用）
 
-在 `load_runner()` 末尾加兩行：
+**Windows 測試**（三種 backend 全部失敗）：
 
-```python
-runner.dit = torch.compile(runner.dit, mode="reduce-overhead")
-runner.vae = torch.compile(runner.vae, mode="reduce-overhead")
-```
+| Backend | 結果 | 原因 |
+|---------|------|------|
+| `inductor`（預設）| ❌ crash | 需要 Triton，Linux only |
+| `cudagraphs` | ❌ crash | PyTorch bug（`_schema` AttributeError） |
+| `aot_eager` | ❌ 極慢 | 每 tile 重新追蹤 3.4B 參數，40 分鐘未完成 |
 
-- 第一張圖第一個 tile 多花一次重編譯時間
-- 之後每個 tile 推理速度提升 15–30%
-- 與方案 A/B 可疊加
+**WSL2 測試（2026-12-11）**：inductor 仍然失敗。
+
+根本原因是**模型架構不相容**，而非 OS 問題：
+- `models/dit_v2/rope.py`：`self.rope` 被 TorchDynamo 誤判為 `int`，丟出 `InternalTorchDynamoError`
+- `models/dit_v2/na.py`：`unflatten`、`repeat_concat` 中有動態形狀操作，造成多次 graph break
+- `common/cache.py`：Python 層級的 closure cache 無法被靜態追蹤
+
+**結論：torch.compile 對 SeedVR2 DiT 架構根本不相容，不論 OS。**
 
 ---
 
-### 方案 D：安裝 flash_attn（最難，潛在最大效益）
+### 方案 D：安裝 flash_attn（WSL2 路線）
 
-現在使用 PyTorch SDPA fallback，記憶體效率較低。裝上 flash_attn 後：
-- VRAM 峰值大幅降低 → 512px tiles 可行
-- tiles 從 432 降到 88 → **約 5× 加速**
+**測試結論（2026-12-11）**：WSL2 + flash_attn + tile_size=512 實測比 Windows tile_size=256 **慢 2.3×**，不採用。
 
-**路線 1：Windows 社群編譯 wheel**
-```bash
-pip install flash_attn --find-links https://github.com/bdashore3/flash-attention/releases
-# 需確認對應 CUDA 12.6 + Python 3.10 版本
+| 對比 | tiles | 每 tile | 總時間（tiles） |
+|------|-------|---------|----------------|
+| Windows tile_size=256（現行）| 432 | ~2.1s | **~15 min** |
+| WSL tile_size=512 + flash_attn | 88 | ~24s | **~35 min** |
+
+**失敗原因分析：**
+- flash_attn 確實加速了 DiT Attention（每 tile DiT 推理 ~0.8s，與 256px 相近）
+- 但 **VAE encode/decode 才是 512px 的瓶頸**（~23s/tile），處理面積是 256px 的 4×
+- flash_attn 不影響 VAE，所以 tile 數減少（432→88）遠不足以抵消 VAE 的開銷增加
+
+**WSL 環境已建立：**
 ```
-
-**路線 2：WSL2（最穩定）**
-- 在 WSL2 Ubuntu 環境重建專案
-- Linux 有官方 wheel：`pip install flash_attn`
-- 可直接使用 512px tiles
+Ubuntu 24.04 / Python 3.12 / torch 2.5.1+cu121
+flash_attn 2.8.3 / venv: ~/seedvr_venv
+啟動: wsl -d Ubuntu -- bash -c 'cd /mnt/y/code/SeedVR && ~/seedvr_venv/bin/python tiled_upscale.py ...'
+```
 
 ---
 
 ## 建議執行順序（更新後）
 
 ```
-❌ 方案 A (tile_size=384) → 實測比 256 慢 67%，不採用
-✅ 方案 B：overlap=32    → 在 tile_size=256 基礎上，tiles 432→336，節省 ~22%（900s → ~700s）
-✅ 方案 C：torch.compile → 再疊加 15–30%（~700s → ~490-595s）
-🔑 方案 D：flash_attn   → VRAM 大降，可能讓 tile_size=512 可行（88 tiles × faster/tile）
+❌ 方案 A (tile_size=384)        → 實測比 256 慢 67%，不採用
+✅ 方案 B：overlap=32            → tiles 432→336，實測穩定快 17%（~900s → ~750s），品質待視覺確認
+❌ 方案 C：torch.compile         → Windows + WSL 均失敗，模型架構不相容（見下方說明）
+❌ 方案 D：WSL + flash_attn 512px → 實測慢 2.3×，VAE 是瓶頸，不採用
 ```
